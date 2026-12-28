@@ -1,31 +1,62 @@
-
 import streamlit as st
 import subprocess
 import tempfile
+import zipfile
+import io
+import re
 from pathlib import Path
+from urllib.parse import urlparse
 import imageio_ffmpeg
+import yt_dlp
 from faster_whisper import WhisperModel
 
 st.set_page_config(
-    page_title="ClipAI",
+    page_title="ClipAI Studio",
     page_icon="🎬",
     layout="wide"
 )
 
-st.title("🎬 ClipAI")
-st.subheader("Turn long videos into short viral-style clips")
+st.title("🎬 ClipAI Studio")
+st.subheader("Turn long videos into TikTok-ready clips")
 
-video = st.file_uploader(
-    "Upload a video you have permission to edit",
-    type=["mp4", "mov", "webm"]
+method = st.radio(
+    "Video source",
+    ["YouTube Link", "Upload Video"],
+    horizontal=True
 )
 
-length = st.selectbox(
-    "Clip length (seconds)", [30, 45, 60]
+url = ""
+video = None
+
+if method == "YouTube Link":
+    url = st.text_input(
+        "Paste your YouTube link",
+        placeholder="https://www.youtube.com/watch?v=..."
+    )
+else:
+    video = st.file_uploader(
+        "Upload your video",
+        type=["mp4", "mov", "webm"]
+    )
+
+permission = st.checkbox(
+    "I own this video or have permission to download and edit it."
 )
 
-count = st.selectbox(
-    "Number of clips", [3, 5, 10]
+col1, col2 = st.columns(2)
+
+with col1:
+    length = st.selectbox(
+        "Clip length", [30, 45, 60]
+    )
+
+with col2:
+    count = st.selectbox(
+        "Number of clips", [3, 5, 10]
+    )
+
+captions = st.checkbox(
+    "Add automatic captions", value=True
 )
 
 @st.cache_resource
@@ -34,75 +65,262 @@ def load_model():
         "base", device="cpu", compute_type="int8"
     )
 
-if video:
-    st.video(video)
+def timestamp(seconds):
+    ms = max(0, int(seconds * 1000))
+    return (
+        f"{ms // 3600000:02}:"
+        f"{ms // 60000 % 60:02}:"
+        f"{ms // 1000 % 60:02},"
+        f"{ms % 1000:03}"
+    )
 
-if st.button("Generate Clips", type="primary"):
-    if not video:
-        st.warning("Upload a video first.")
+def make_captions(segments, start, end, path):
+    lines = []
+    n = 1
+
+    for seg in segments:
+        a = max(seg.start, start)
+        b = min(seg.end, end)
+
+        if b > a:
+            lines.extend([
+                str(n),
+                f"{timestamp(a-start)} --> {timestamp(b-start)}",
+                seg.text.strip(),
+                ""
+            ])
+            n += 1
+
+    path.write_text(
+        "\n".join(lines), encoding="utf-8"
+    )
+
+if st.button("🚀 Generate AI Clips", type="primary"):
+
+    st.session_state["results"] = []
+
+    if not permission:
+        st.warning("Please confirm video permission.")
+
+    elif not url and video is None:
+        st.warning("Add a video first.")
+
     else:
         try:
             with tempfile.TemporaryDirectory() as folder:
-                source = Path(folder) / "input.mp4"
-                source.write_bytes(video.getvalue())
+                folder = Path(folder)
+                ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
 
-                with st.spinner("AI is analyzing your video..."):
-                    model = load_model()
-                    segments, info = model.transcribe(str(source))
-                    segments = list(segments)
+                if method == "YouTube Link":
+                    host = urlparse(url).hostname
 
-                    candidates = []
+                    if host not in [
+                        "youtube.com",
+                        "www.youtube.com",
+                        "m.youtube.com",
+                        "youtu.be"
+                    ]:
+                        raise ValueError(
+                            "Please enter a valid YouTube link."
+                        )
 
-                    for seg in segments:
-                        start = max(0, seg.start)
-                        end = start + length
+                    with st.spinner("Retrieving video..."):
+                        options = {
+                            "format": "best[ext=mp4][height<=720]",
+                            "outtmpl": str(folder / "source.%(ext)s"),
+                            "noplaylist": True,
+                            "max_filesize": 200000000,
+                            "socket_timeout": 30,
+                            "match_filter": yt_dlp.utils.match_filter_func(
+                                "duration <= 900"
+                            )
+                        }
 
-                        if end <= info.duration:
-                            score = len(seg.text.split())
-                            candidates.append((score, start))
+                        with yt_dlp.YoutubeDL(options) as ydl:
+                            ydl.download([url])
 
-                    candidates.sort(reverse=True)
+                        files = list(folder.glob("source.mp4"))
 
-                    selected = []
-                    for score, start in candidates:
-                        if all(abs(start-s) >= length for s in selected):
-                            selected.append(start)
-                        if len(selected) >= count:
-                            break
+                        if not files:
+                            raise ValueError(
+                                "Video unavailable or exceeds the limits."
+                            )
 
-                    results = []
-                    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+                        source = files[0]
 
-                    for i, start in enumerate(selected):
-                        output = Path(folder) / f"clip_{i+1}.mp4"
+                else:
+                    source = folder / "source.mp4"
+                    source.write_bytes(video.getvalue())
 
-                        subprocess.run([
-                            ffmpeg, "-y",
-                            "-ss", str(start),
-                            "-i", str(source),
-                            "-t", str(length),
-                            "-vf",
-                            "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
-                            "-c:v", "libx264",
-                            "-preset", "veryfast",
-                            "-c:a", "aac",
-                            "-movflags", "+faststart",
-                            str(output)
-                        ], check=True, capture_output=True)
+                st.info("AI is analyzing the video...")
 
-                        results.append(output.read_bytes())
+                model = load_model()
+                segments, info = model.transcribe(
+                    str(source), vad_filter=True
+                )
+                segments = list(segments)
 
-                    st.session_state["clips"] = results
+                if info.duration < length:
+                    raise ValueError(
+                        "Video is shorter than the selected clip length."
+                    )
+
+                if info.duration > 900:
+                    raise ValueError(
+                        "Please use a video under 15 minutes."
+                    )
+
+                keywords = [
+                    "crazy", "secret", "insane",
+                    "amazing", "truth", "never",
+                    "best", "worst", "mistake",
+                    "money", "why", "how"
+                ]
+
+                candidates = []
+
+                for seg in segments:
+                    start = max(0, seg.start)
+                    end = start + length
+
+                    if end > info.duration:
+                        continue
+
+                    text = " ".join(
+                        s.text for s in segments
+                        if s.end > start and s.start < end
+                    ).lower()
+
+                    words = re.findall(r"\b\w+\b", text)
+
+                    score = len(words) + sum(
+                        words.count(k) * 5
+                        for k in keywords
+                    )
+
+                    candidates.append((score, start))
+
+                candidates.sort(reverse=True)
+
+                selected = []
+
+                for score, start in candidates:
+                    if score > 0 and all(
+                        abs(start-s) >= length
+                        for _, s in selected
+                    ):
+                        selected.append((score, start))
+
+                    if len(selected) >= count:
+                        break
+
+                if not selected:
+                    raise ValueError(
+                        "No suitable speaking moments found."
+                    )
+
+                results = []
+                progress = st.progress(0)
+
+                for i, (score, start) in enumerate(selected):
+
+                    output = folder / f"ClipAI_{i+1}.mp4"
+                    subtitle = folder / f"captions_{i+1}.srt"
+
+                    filters = (
+                        "scale=720:1280:"
+                        "force_original_aspect_ratio=increase,"
+                        "crop=720:1280,setsar=1"
+                    )
+
+                    if captions:
+                        make_captions(
+                            segments, start,
+                            start + length, subtitle
+                        )
+
+                        filters += (
+                            f",subtitles={subtitle.name}:"
+                            "force_style='FontSize=18,"
+                            "Bold=1,Outline=2,"
+                            "Alignment=2,MarginV=35'"
+                        )
+
+                    subprocess.run([
+                        ffmpeg, "-y",
+                        "-ss", str(start),
+                        "-i", str(source),
+                        "-t", str(length),
+                        "-vf", filters,
+                        "-c:v", "libx264",
+                        "-preset", "ultrafast",
+                        "-crf", "24",
+                        "-c:a", "aac",
+                        "-movflags", "+faststart",
+                        str(output)
+                    ], cwd=str(folder),
+                       check=True,
+                       capture_output=True)
+
+                    results.append({
+                        "name": output.name,
+                        "data": output.read_bytes(),
+                        "score": score,
+                        "start": start
+                    })
+
+                    progress.progress(
+                        (i + 1) / len(selected)
+                    )
+
+                st.session_state["results"] = results
+                st.success(
+                    f"Created {len(results)} clips!"
+                )
+
+        except subprocess.CalledProcessError as e:
+            st.error(
+                e.stderr.decode(
+                    errors="replace"
+                )[-1500:]
+            )
 
         except Exception as e:
             st.error(str(e))
 
-for i, clip in enumerate(st.session_state.get("clips", [])):
-    st.subheader(f"Clip {i+1}")
-    st.video(clip)
+results = st.session_state.get("results", [])
+
+if results:
+    st.header("Your AI Clips")
+
+    for i, result in enumerate(results):
+        st.subheader(f"Clip {i+1}")
+
+        st.caption(
+            f"Highlight score: {result['score']} | "
+            f"Starts at {result['start']:.0f} seconds"
+        )
+
+        st.video(result["data"])
+
+        st.download_button(
+            f"Download Clip {i+1}",
+            result["data"],
+            file_name=result["name"],
+            mime="video/mp4"
+        )
+
+    archive = io.BytesIO()
+
+    with zipfile.ZipFile(archive, "w") as z:
+        for result in results:
+            z.writestr(
+                result["name"], result["data"]
+            )
+
     st.download_button(
-        f"Download Clip {i+1}",
-        clip,
-        file_name=f"ClipAI_{i+1}.mp4",
-        mime="video/mp4"
+        "📦 Download All Clips",
+        archive.getvalue(),
+        file_name="ClipAI_Clips.zip",
+        mime="application/zip"
     )
