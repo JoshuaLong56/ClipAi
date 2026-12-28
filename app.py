@@ -126,7 +126,9 @@ if st.button("🚀 Generate AI Clips", type="primary"):
 
                     with st.spinner("Retrieving video..."):
                         options = {
-                            "format": "best[ext=mp4][height<=720]",
+                            "format": "bv*[height<=720]+ba/b[height<=720]/b",
+                            "ffmpeg_location": ffmpeg,
+                            "merge_output_format": "mp4",
                             "outtmpl": str(folder / "source.%(ext)s"),
                             "noplaylist": True,
                             "max_filesize": 200000000,
@@ -139,7 +141,10 @@ if st.button("🚀 Generate AI Clips", type="primary"):
                         with yt_dlp.YoutubeDL(options) as ydl:
                             ydl.download([url])
 
-                        files = list(folder.glob("source.mp4"))
+                        files = [
+                            p for p in folder.glob("source.*")
+                            if p.suffix in (".mp4", ".webm", ".mkv", ".mov")
+                            ]
 
                         if not files:
                             raise ValueError(
